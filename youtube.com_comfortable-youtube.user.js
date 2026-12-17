@@ -1,15 +1,22 @@
 // ==UserScript==
 // @name         Comfortable YouTube
 // @namespace    https://github.com/hungcat/userscripts/
-// @version      0.7.0
+// @version      0.8.0
 // @description  Remember playback speed for each channel and make YouTube more comfortable to watch
 // @author       hungcat
 // @match        *://www.youtube.com/*
 // @exclude      *://www.youtube.com/tv*
 // @exclude      *://www.youtube.com/embed/*
 // @exclude      *://www.youtube.com/live_chat*
+// @run-at       document-idle
+// @noframes
+// @license      MIT
 // @grant        GM_setValue
 // @grant        GM_getValue
+// @grant        GM_listValues
+// @grant        GM_deleteValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_info
 // @grant        unsafeWindow
 // @updateURL    https://github.com/hungcat/userscripts/raw/main/youtube.com_comfortable-youtube.user.js
 // @downloadURL  https://github.com/hungcat/userscripts/raw/main/youtube.com_comfortable-youtube.user.js
@@ -19,60 +26,196 @@
 (function (d, Util, YT) {
     'use strict';
 
+    const SETTINGS_PREFIX = 'CY_PLAYBACKRATE_';
+    const RATE_CHANGE_GUARD_MS = 1000;
+    const OWNER_SYNC_GRACE_MS = 5000;
+    const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || 'unknown';
+
     let lastCompatibilityWarning = '';
+    let compatibilityTimer = null;
+    let contextUpdatedAt = Date.now();
+    let rateChangeGuard = null;
 
     d.addEventListener('yt-navigate-finish', () => {
+        contextUpdatedAt = Date.now();
         scheduleCompatibilityCheck();
-        Util.tryTask(playerReady, YT.getVideo, 1000, 30);
+        schedulePlayerSetup();
     });
 
+    window.addEventListener('pagehide', cleanup);
+
     scheduleCompatibilityCheck();
-    Util.tryTask(playerReady, YT.getVideo, 1000, 30);
+    schedulePlayerSetup();
+    registerMenuCommands();
+
     unsafeWindow.CY = Object.freeze({
-        version: '0.7.0',
+        version: VERSION,
         inspect: inspectCompatibility,
-        runTests: runSelfTests,
     });
+
+    function cleanup() {
+        if (compatibilityTimer !== null) {
+            clearTimeout(compatibilityTimer);
+            compatibilityTimer = null;
+        }
+        Util.cancelTask(playerReady);
+        clearRateChangeGuard();
+    }
+
+    function schedulePlayerSetup() {
+        Util.tryTask(playerReady, isPlayerReady, 500, 60);
+    }
+
+    function isPlayerReady() {
+        const pageType = getPageType();
+        if (!pageType) return false;
+        const video = YT.getVideo();
+        if (!video || video.readyState < 1) return false;
+        const api = YT.getAPI();
+        if (!isVideoContextCurrent(api)) return false;
+        if (pageType === 'shorts') return true;
+        if (!api || typeof api.setPlaybackRate !== 'function') return false;
+        return YT.isOwnerLinkSynced(api, Date.now() - contextUpdatedAt >= OWNER_SYNC_GRACE_MS);
+    }
 
     function playerReady() {
         inspectCompatibility();
+        if (!isPlayerReady()) return;
+        applyCurrentPlaybackRate();
+        attachVideoListeners(YT.getVideo());
+    }
+
+    function applyCurrentPlaybackRate() {
         const api = YT.getAPI();
         const video = YT.getVideo();
-        if (!video) return;
-        const playbackRateKey = YT.getPlaybackRateKey();
-        const savedRate = playbackRateKey ? GM_getValue(playbackRateKey, 2) : 2;
-        applyPlaybackRate(api, video, resolvePlaybackRate(playbackRateKey, YT.isLive(), savedRate), isShortsPage());
+        if (!video || !isVideoContextCurrent(api)) return;
+        const key = getPlaybackRateKey();
+        const live = YT.isLive(video, api);
+        const savedRate = key ? GM_getValue(key, 2) : 2;
+        const rate = resolvePlaybackRate(key, live, savedRate);
+        if (Math.abs(video.playbackRate - rate) < 0.001) return;
+        if (key) guardRateChange(key);
+        applyPlaybackRate(api, video, rate, isShortsPage());
+    }
 
-        if (video && !video.dataset.CY_SETRATECHANGE) {
-            video.dataset.CY_SETRATECHANGE = true;
-            video.addEventListener('ratechange', function () {
-                const key = YT.getPlaybackRateKey();
-                if (!YT.isLive() && key) GM_setValue(key, this.playbackRate);
-            });
-            video.addEventListener('loadedmetadata', () => {
-                const key = YT.getPlaybackRateKey();
-                const rate = key ? GM_getValue(key, 2) : 2;
-                applyPlaybackRate(YT.getAPI(), video, resolvePlaybackRate(key, YT.isLive(), rate), isShortsPage());
-            });
+    function attachVideoListeners(video) {
+        if (video.dataset.CY_SETRATECHANGE) return;
+        video.dataset.CY_SETRATECHANGE = '1';
+        video.addEventListener('ratechange', function () {
+            if (this !== YT.getVideo()) return;
+            const api = YT.getAPI();
+            if (!isVideoContextCurrent(api)) return;
+            const key = getPlaybackRateKey();
+            if (!key || YT.isLive(this, api)) return;
+            if (isRateChangeGuarded(key)) return;
+            GM_setValue(key, this.playbackRate);
+        });
+        video.addEventListener('loadedmetadata', function () {
+            if (this !== YT.getVideo()) return;
+            schedulePlayerSetup();
+        });
+    }
+
+    function guardRateChange(key) {
+        clearRateChangeGuard();
+        rateChangeGuard = {
+            key,
+            timer: setTimeout(() => {
+                rateChangeGuard = null;
+            }, RATE_CHANGE_GUARD_MS),
+        };
+    }
+
+    function clearRateChangeGuard() {
+        if (rateChangeGuard && rateChangeGuard.timer != null) clearTimeout(rateChangeGuard.timer);
+        rateChangeGuard = null;
+    }
+
+    function isRateChangeGuarded(key) {
+        return Boolean(rateChangeGuard && rateChangeGuard.key === key);
+    }
+
+    function getPageType() {
+        const pathname = window.location.pathname;
+        if (/^\/shorts(?:\/|$)/.test(pathname)) return 'shorts';
+        if (/^\/watch(?:\/|$)/.test(pathname) || /^\/live(?:\/|$)/.test(pathname) || /\/live\/?$/.test(pathname)) {
+            return 'standard';
+        }
+        return null;
+    }
+
+    function isShortsPage() {
+        return getPageType() === 'shorts';
+    }
+
+    function getCurrentVideoId() {
+        try {
+            const url = new URL(window.location.href);
+            if (/^\/watch(?:\/|$)/.test(url.pathname)) return url.searchParams.get('v');
+            const match = url.pathname.match(/^\/(?:shorts|live)\/([^/?#]+)/);
+            return match ? match[1] : null;
+        } catch (error) {
+            return null;
         }
     }
 
-    function inspectCompatibility() {
-        if (!/\/(watch|live|shorts)\b/.test(window.location.pathname)) return null;
+    function getFlexyVideoId() {
+        const flexy = d.querySelector('ytd-watch-flexy');
+        return flexy && (flexy.getAttribute('video-id') || flexy.videoId) || null;
+    }
 
+    function getPlayerVideoId(api) {
+        if (!api || typeof api.getVideoData !== 'function') return null;
+        try {
+            const data = api.getVideoData();
+            return data && data.video_id || null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function isVideoContextCurrent(api) {
+        const pageType = getPageType();
+        if (!pageType) return false;
+        const urlVideoId = getCurrentVideoId();
+        if (pageType === 'shorts') {
+            if (!urlVideoId) return true;
+            const activeReel = d.querySelector('ytd-reel-video-renderer[is-active]');
+            const activeId = activeReel && (activeReel.getAttribute('video-id') || activeReel.getAttribute('data-video-id'));
+            return !activeId || activeId === urlVideoId;
+        }
+        const flexyVideoId = getFlexyVideoId();
+        const expectedVideoId = urlVideoId || flexyVideoId;
+        if (urlVideoId && flexyVideoId && flexyVideoId !== urlVideoId) return false;
+        const playerVideoId = getPlayerVideoId(api);
+        if (expectedVideoId && playerVideoId && playerVideoId !== expectedVideoId) return false;
+        if (flexyVideoId && playerVideoId && flexyVideoId !== playerVideoId) return false;
+        return true;
+    }
+
+    function getPlaybackRateKey() {
+        if (isShortsPage()) return null;
+        const channelID = YT.getChannelID();
+        return channelID ? SETTINGS_PREFIX + channelID : null;
+    }
+
+    function inspectCompatibility() {
+        const pageType = getPageType();
+        if (!pageType) return null;
+
+        const shorts = pageType === 'shorts';
         const selectors = {
             player: Boolean(YT.getAPI()),
             video: Boolean(YT.getVideo()),
-            channelLink: Boolean(YT.getChannelID()),
+            channelLink: !shorts && Boolean(YT.getChannelID()),
         };
-        const shorts = isShortsPage();
         const report = {
-            version: '0.7.0',
+            version: VERSION,
             url: window.location.href,
             pageType: shorts ? 'shorts' : 'standard',
             features: {
                 playbackRate: selectors.video && (shorts || selectors.player),
-                perChannelSettings: selectors.channelLink,
+                perChannelSettings: !shorts && selectors.channelLink,
             },
             selectors,
         };
@@ -92,17 +235,41 @@
     }
 
     function scheduleCompatibilityCheck() {
-        window.setTimeout(inspectCompatibility, 5000);
+        if (compatibilityTimer !== null) clearTimeout(compatibilityTimer);
+        compatibilityTimer = setTimeout(() => {
+            compatibilityTimer = null;
+            inspectCompatibility();
+        }, 5000);
+    }
+
+    function registerMenuCommands() {
+        if (typeof GM_registerMenuCommand !== 'function') return;
+        GM_registerMenuCommand('Reset saved playback speeds', resetSavedPlaybackRates);
+    }
+
+    function resetSavedPlaybackRates() {
+        if (typeof GM_listValues !== 'function' || typeof GM_deleteValue !== 'function') {
+            notify('[CY] This userscript manager does not support clearing saved values.');
+            return;
+        }
+        const keys = GM_listValues().filter(key => key.indexOf(SETTINGS_PREFIX) === 0);
+        if (!keys.length) {
+            notify('[CY] No saved playback speeds.');
+            return;
+        }
+        if (typeof window.confirm === 'function' && !window.confirm(`[CY] Delete ${keys.length} saved playback speed(s)?`)) return;
+        keys.forEach(key => GM_deleteValue(key));
+        notify(`[CY] Deleted ${keys.length} saved playback speed(s).`);
+    }
+
+    function notify(message) {
+        if (typeof window.alert === 'function') window.alert(message);
     }
 
     function resolvePlaybackRate(playbackRateKey, isLive, savedRate) {
         if (isLive) return 1;
         const rate = Number(playbackRateKey ? savedRate : 2);
         return Number.isFinite(rate) && rate > 0 ? rate : 2;
-    }
-
-    function isShortsPage() {
-        return /^\/shorts(?:\/|$)/.test(window.location.pathname);
     }
 
     function applyPlaybackRate(api, video, rate, shorts) {
@@ -112,40 +279,6 @@
             api.setPlaybackRate(rate);
         }
     }
-
-    function runSelfTests() {
-        const testVideo = { playbackRate: 1 };
-        const testPlayer = { setPlaybackRate(rate) { this.playbackRate = rate; } };
-        const tests = [
-            ['channel IDs are read from channel URLs', () => YT.parseChannelID('https://www.youtube.com/channel/UCtest123') === 'UCtest123'],
-            ['channel handles are read from channel URLs', () => YT.parseChannelID('https://www.youtube.com/@example') === '@example'],
-            ['invalid channel URLs are rejected', () => YT.parseChannelID('not a URL') === null],
-            ['first-time channels default to 2x', () => resolvePlaybackRate('CY_PLAYBACKRATE_new', false, 2) === 2],
-            ['saved channel speed is restored', () => resolvePlaybackRate('CY_PLAYBACKRATE_saved', false, 1.5) === 1.5],
-            ['live streams stay at 1x', () => resolvePlaybackRate('CY_PLAYBACKRATE_live', true, 2) === 1],
-            ['shorts use the HTML video playback rate', () => {
-                applyPlaybackRate(testPlayer, testVideo, 2, true);
-                return testVideo.playbackRate === 2 && testPlayer.playbackRate === undefined;
-            }],
-            ['video fallback works without the YouTube player API', () => {
-                testVideo.playbackRate = 1;
-                applyPlaybackRate(null, testVideo, 2, false);
-                return testVideo.playbackRate === 2;
-            }],
-        ];
-        const results = tests.map(([name, test]) => {
-            try {
-                const passed = test();
-                return { name, passed, error: passed ? '' : 'Assertion failed' };
-            } catch (error) {
-                return { name, passed: false, error: error.message };
-            }
-        });
-        const failed = results.filter(result => !result.passed);
-        console.table(results);
-        console.info(`[CY] self-tests: ${results.length - failed.length}/${results.length} passed`);
-        return { passed: failed.length === 0, results };
-    }
 })(document, (function () {
     const toString = Object.prototype.toString;
     function checkType(obj, type) {
@@ -153,52 +286,155 @@
     }
 
     const task_dict = {};
+    function cancelTask(task) {
+        const stop = task_dict[task];
+        if (stop) stop();
+    }
+
     function tryTask(/* task, condition, interval, retry_limit */) {
-        let retry_count = 0;
         const task = checkType(arguments[0], 'function') ? arguments[0] : (() => { }),
             condition = checkType(arguments[1], 'function') ? arguments[1] : (() => true),
             interval = checkType(arguments[2], 'number') ? arguments[2] : 1000,
             retry_limit = checkType(arguments[3], 'number') ? arguments[3] : 100;
 
-        if (task_dict[task] != null) return;
-        task_dict[task] = setInterval(() => {
-            if (retry_limit >= 0 && ++retry_count > retry_limit) {
-                clearInterval(task_dict[task]);
-                task_dict[task] = null;
-            } else if (condition()) {
-                task();
-                clearInterval(task_dict[task]);
-                task_dict[task] = null;
+        cancelTask(task);
+        let stopped = false;
+        let attempts = 0;
+        let timer = null;
+
+        const stop = () => {
+            if (stopped) return;
+            stopped = true;
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
             }
-        }, interval);
+            if (task_dict[task] === stop) delete task_dict[task];
+        };
+
+        const attempt = () => {
+            if (stopped) return;
+            attempts++;
+            let ready = false;
+            try {
+                ready = Boolean(condition());
+            } catch (error) {
+                console.error('[CY] task condition failed:', error);
+            }
+            if (ready) {
+                stop();
+                try {
+                    task();
+                } catch (error) {
+                    console.error('[CY] task failed:', error);
+                }
+                return;
+            }
+            if (retry_limit >= 0 && attempts > retry_limit) {
+                stop();
+                return;
+            }
+            timer = setTimeout(attempt, interval);
+        };
+
+        task_dict[task] = stop;
+        attempt();
+        return stop;
     }
 
-    return { checkType, tryTask };
+    return { checkType, tryTask, cancelTask };
 })(), (function (d) {
     function parseChannelID(href) {
         try {
-            const pathname = new URL(href, window.location.href).pathname;
-            const match = pathname.match(/\/(?:channel|user)\/([^/]+)|\/(@[^/]+)/);
+            if (typeof href !== 'string' || !/^https?:\/\//i.test(href)) return null;
+            const url = new URL(href);
+            if (!/(^|\.)youtube\.com$/i.test(url.hostname)) return null;
+            const match = url.pathname.match(/^\/(?:(?:channel|user|c)\/([^/]+)|(@[^/]+))/);
             return match ? (match[1] || match[2]) : null;
         } catch (error) {
             return null;
         }
     }
 
+    function getOwnerLink() {
+        return d.querySelector('ytd-video-owner-renderer > a');
+    }
+
     function getChannelID() {
-        const ownerLink = d.querySelector('ytd-video-owner-renderer > a');
-        return ownerLink ? parseChannelID(ownerLink.href) : null;
+        const ownerLink = getOwnerLink();
+        const ownerID = ownerLink ? parseChannelID(ownerLink.href) : null;
+        if (ownerID) return ownerID;
+        const links = d.querySelectorAll('ytd-video-owner-renderer a[href]');
+        for (const link of links) {
+            const parsed = parseChannelID(link.href);
+            if (parsed) return parsed;
+        }
+        return null;
+    }
+
+    function getOwnerText() {
+        const channelName = d.querySelector('ytd-video-owner-renderer #channel-name');
+        if (channelName && channelName.textContent) return channelName.textContent;
+        const ownerLink = getOwnerLink();
+        return ownerLink ? ownerLink.textContent : '';
+    }
+
+    function normalizeText(value) {
+        return String(value || '').replace(/\s+/g, ' ').trim();
+    }
+
+    function getVideoData(api) {
+        if (!api || typeof api.getVideoData !== 'function') return null;
+        try {
+            return api.getVideoData();
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function isOwnerLinkSynced(api, allowMismatch) {
+        const ownerLink = getOwnerLink();
+        if (!ownerLink || !parseChannelID(ownerLink.href)) return false;
+        const data = getVideoData(api);
+        const author = normalizeText(data && data.author);
+        const ownerText = normalizeText(getOwnerText());
+        if (author && ownerText && !ownerText.includes(author) && !author.includes(ownerText)) {
+            return Boolean(allowMismatch);
+        }
+        return true;
+    }
+
+    function isLive(video, api) {
+        const data = getVideoData(api);
+        if (data && (data.isLive === true || data.isWindowedLive === true)) return true;
+        const currentVideo = video || d.getElementsByTagName('video')[0];
+        if (currentVideo && currentVideo.duration === Infinity) return true;
+        if (api && typeof api.getDuration === 'function') {
+            try {
+                if (api.getDuration() === Infinity) return true;
+            } catch (error) {
+                // fall through to the badge check
+            }
+        }
+        return d.getElementsByClassName('ytp-live').length > 0;
+    }
+
+    function getVideo() {
+        if (/^\/shorts(?:\/|$)/.test(window.location.pathname)) {
+            const reelVideo = d.querySelector('#reel-video-renderer video, ytd-reel-video-renderer[is-active] video');
+            if (reelVideo) return reelVideo;
+            const videos = Array.from(d.getElementsByTagName('video'));
+            return videos.find(video => video.readyState > 0) || videos[0];
+        }
+        return d.querySelector('#movie_player video') || d.getElementsByTagName('video')[0];
     }
 
     return {
         getAPI: function () { return d.getElementById('movie_player'); },
-        getVideo: function () { return d.getElementsByTagName('video')[0]; },
+        getVideo,
         getChannelID,
         parseChannelID,
-        getPlaybackRateKey: function () {
-            const channelID = getChannelID();
-            return channelID ? 'CY_PLAYBACKRATE_' + channelID : null;
-        },
-        isLive: function () { return d.getElementsByClassName('ytp-live').length > 0; },
+        isOwnerLinkSynced,
+        isLive,
     };
 })(document));

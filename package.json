@@ -1,0 +1,15 @@
+{
+  "name": "hungcat-userscripts",
+  "private": true,
+  "version": "0.8.0",
+  "description": "Userscripts for YouTube by hungcat",
+  "license": "MIT",
+  "scripts": {
+    "lint": "node --check youtube.com_comfortable-youtube.user.js",
+    "test": "npm run lint && node --test test/comfortable-youtube.test.js",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0"
+  }
+}

@@ -1,0 +1,307 @@
+const { test, expect } = require('@playwright/test');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const scriptPath = path.join(__dirname, '..', '..', 'youtube.com_comfortable-youtube.user.js');
+const scriptSource = fs.readFileSync(scriptPath, 'utf8');
+const metadataVersion = (scriptSource.match(/^\/\/ @version\s+(\S+)/m) || [])[1];
+const WATCH_URL = process.env.CY_E2E_VIDEO_URL || 'https://www.youtube.com/watch?v=dQw4w9WgXcQ';
+const SHORTS_SOURCE_URL = process.env.CY_E2E_SHORTS_SOURCE_URL || 'https://www.youtube.com/@YouTube/shorts';
+const LIVE_URL = process.env.CY_E2E_LIVE_URL || 'https://www.youtube.com/@LofiGirl/live';
+
+async function createYouTubeContext(browser, options = {}) {
+    const context = await browser.newContext({
+        locale: 'en-US',
+        timezoneId: 'UTC',
+        viewport: { width: 1280, height: 720 },
+    });
+    await context.addCookies([
+        { name: 'SOCS', value: 'CAI', domain: '.youtube.com', path: '/' },
+        { name: 'CONSENT', value: 'YES+cb', domain: '.youtube.com', path: '/' },
+    ]);
+    await context.addInitScript(({ source, version, seed }) => {
+        if (window.top !== window) return;
+        const STORE_KEY = '__CY_E2E_GM_STORE__';
+        let store = {};
+        try {
+            const existing = localStorage.getItem(STORE_KEY);
+            if (existing) {
+                store = JSON.parse(existing);
+            } else if (seed) {
+                store = Object.assign({}, seed);
+                localStorage.setItem(STORE_KEY, JSON.stringify(store));
+            }
+        } catch (error) {
+            store = {};
+        }
+        const save = () => {
+            try {
+                localStorage.setItem(STORE_KEY, JSON.stringify(store));
+            } catch (error) {
+                // ignore storage errors on non-http documents
+            }
+        };
+        window.unsafeWindow = window;
+        window.GM_getValue = (key, defaultValue) => (
+            Object.prototype.hasOwnProperty.call(store, key) ? store[key] : defaultValue
+        );
+        window.GM_setValue = (key, value) => {
+            store[key] = value;
+            save();
+        };
+        window.GM_listValues = () => Object.keys(store);
+        window.GM_deleteValue = (key) => {
+            delete store[key];
+            save();
+        };
+        window.GM_registerMenuCommand = () => { };
+        window.GM_info = { script: { version } };
+        window.__CY_E2E_getStore = () => {
+            try {
+                return JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
+            } catch (error) {
+                return {};
+            }
+        };
+        (0, eval)(source);
+    }, { source: scriptSource, version: metadataVersion, seed: options.seed || null });
+    return context;
+}
+
+async function dismissConsent(page) {
+    if (!page.url().includes('consent.youtube.com')) return;
+    const reject = page.getByRole('button', { name: /reject all|decline/i });
+    if (await reject.count()) {
+        await reject.first().click().catch(() => { });
+        await page.waitForLoadState('domcontentloaded');
+    }
+}
+
+async function gotoYouTube(page, url) {
+    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await dismissConsent(page);
+    if (response && !response.ok()) {
+        throw new Error(`Failed to load ${url}: HTTP ${response.status()}`);
+    }
+}
+
+async function getActiveVideoInfo(page) {
+    return page.evaluate(() => {
+        const onShorts = location.pathname.startsWith('/shorts/');
+        const video = onShorts
+            ? (document.querySelector('#reel-video-renderer video') ||
+                Array.from(document.querySelectorAll('video')).find(v => v.readyState > 0 && v.getBoundingClientRect().width > 0))
+            : (document.querySelector('#movie_player video') || document.querySelector('video'));
+        return video ? {
+            readyState: video.readyState,
+            playbackRate: video.playbackRate,
+            duration: video.duration,
+            visible: video.getBoundingClientRect().width > 0,
+        } : null;
+    });
+}
+
+async function waitForPlaybackRate(page, expected, timeout = 90000) {
+    const deadline = Date.now() + timeout;
+    let lastState = null;
+    while (Date.now() < deadline) {
+        const state = await page.evaluate((rate) => {
+            if (!window.CY) return { ok: false, reason: 'window.CY is not available' };
+            const onShorts = location.pathname.startsWith('/shorts/');
+            const video = onShorts
+                ? (document.querySelector('#reel-video-renderer video') ||
+                    Array.from(document.querySelectorAll('video')).find(v => v.readyState > 0 && v.getBoundingClientRect().width > 0))
+                : (document.querySelector('#movie_player video') || document.querySelector('video'));
+            const isAd = Boolean(document.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytp-ad-player-overlay-layout'));
+            return {
+                ok: Boolean(video && video.readyState >= 1 && Math.abs(video.playbackRate - rate) < 0.001 && (onShorts || !isAd)),
+                isAd,
+                playbackRate: video?.playbackRate ?? null,
+                readyState: video?.readyState ?? null,
+                duration: video?.duration ?? null,
+            };
+        }, expected);
+        lastState = state;
+        if (state.ok) return;
+
+        const skip = page.locator('.ytp-skip-ad-button, .ytp-ad-skip-button, button.ytp-skip-ad-button');
+        if (await skip.count().catch(() => 0)) {
+            const first = skip.first();
+            if (await first.isVisible().catch(() => false)) {
+                await first.click({ timeout: 1000 }).catch(() => { });
+            }
+        }
+        const noThanks = page.getByRole('button', { name: /^No thanks$/i });
+        if (await noThanks.count().catch(() => 0) && await noThanks.first().isVisible().catch(() => false)) {
+            await noThanks.first().click({ timeout: 1000 }).catch(() => { });
+        }
+        await page.waitForTimeout(500);
+    }
+    throw new Error(`Timed out waiting for playbackRate ${expected}: ${JSON.stringify(lastState)}`);
+}
+
+test('watch page: DOM contract, default 2x, per-channel persistence and reload restore', async ({ browser }) => {
+    const context = await createYouTubeContext(browser);
+    const page = await context.newPage();
+
+    await gotoYouTube(page, WATCH_URL);
+    await waitForPlaybackRate(page, 2);
+
+    const initial = await page.evaluate(() => {
+        const player = document.getElementById('movie_player');
+        const video = document.querySelector('#movie_player video') || document.querySelector('video');
+        const flexy = document.querySelector('ytd-watch-flexy');
+        const ownerLink = document.querySelector('ytd-video-owner-renderer > a');
+        const channelName = document.querySelector('ytd-video-owner-renderer #channel-name');
+        const data = player && typeof player.getVideoData === 'function' ? player.getVideoData() : null;
+
+        return {
+            report: window.CY.inspect(),
+            hasPlayer: Boolean(player),
+            setPlaybackRate: typeof player?.setPlaybackRate,
+            getVideoData: typeof player?.getVideoData,
+            getDuration: typeof player?.getDuration,
+            flexyVideoId: flexy?.getAttribute('video-id') || null,
+            ownerHref: ownerLink?.href || null,
+            ownerName: channelName?.textContent?.replace(/\s+/g, ' ').trim() || null,
+            author: data?.author || null,
+            playerVideoId: data?.video_id || null,
+            isLiveFlag: data?.isLive ?? null,
+            videoReadyState: video?.readyState ?? null,
+            playbackRate: video?.playbackRate ?? null,
+            store: window.__CY_E2E_getStore(),
+        };
+    });
+
+    expect(initial.report.version).toBe(metadataVersion);
+    expect(initial.report.pageType).toBe('standard');
+    expect(initial.report.selectors).toEqual({ player: true, video: true, channelLink: true });
+    expect(initial.report.features).toEqual({ playbackRate: true, perChannelSettings: true });
+    expect(initial.hasPlayer).toBe(true);
+    expect(initial.setPlaybackRate).toBe('function');
+    expect(initial.getVideoData).toBe('function');
+    expect(initial.getDuration).toBe('function');
+    expect(initial.flexyVideoId).toBeTruthy();
+    expect(initial.ownerHref).toMatch(/^https:\/\/www\.youtube\.com\/(channel|user|c)\/|^https:\/\/www\.youtube\.com\/@/);
+    expect(initial.ownerName).toContain(initial.author);
+    expect(initial.playerVideoId).toBe(initial.flexyVideoId);
+    expect(initial.isLiveFlag).toBe(false);
+    expect(initial.videoReadyState).toBeGreaterThanOrEqual(1);
+    expect(initial.playbackRate).toBe(2);
+    expect(Object.keys(initial.store).filter(key => key.startsWith('CY_PLAYBACKRATE_'))).toEqual([]);
+
+    await page.waitForTimeout(1200);
+    await page.evaluate(() => {
+        document.getElementById('movie_player').setPlaybackRate(1.5);
+    });
+    await expect.poll(async () => {
+        const store = await page.evaluate(() => window.__CY_E2E_getStore());
+        const entry = Object.entries(store).find(([key]) => key.startsWith('CY_PLAYBACKRATE_'));
+        return entry ? entry[1] : null;
+    }, { timeout: 10000 }).toBe(1.5);
+
+    const savedKey = await page.evaluate(() => {
+        const store = window.__CY_E2E_getStore();
+        return Object.keys(store).find(key => key.startsWith('CY_PLAYBACKRATE_')) || null;
+    });
+    expect(savedKey).toMatch(/^CY_PLAYBACKRATE_/);
+
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await waitForPlaybackRate(page, 1.5);
+    const restored = await getActiveVideoInfo(page);
+    expect(restored.playbackRate).toBe(1.5);
+    expect(restored.readyState).toBeGreaterThanOrEqual(1);
+    await context.close();
+});
+
+test('shorts page: script targets the active reel video and applies 2x without per-channel storage', async ({ browser }) => {
+    const context = await createYouTubeContext(browser);
+    const page = await context.newPage();
+
+    await gotoYouTube(page, SHORTS_SOURCE_URL);
+    await dismissConsent(page);
+    const shortUrl = await page.waitForFunction(() => {
+        const anchors = Array.from(document.querySelectorAll('a[href^="/shorts/"]'));
+        const href = anchors.map(anchor => anchor.getAttribute('href')).find(value => /^\/shorts\/[A-Za-z0-9_-]{6,}/.test(value || ''));
+        return href ? new URL(href, location.origin).href : null;
+    }, null, { timeout: 45000 }).then(handle => handle.jsonValue());
+
+    await page.goto(shortUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await dismissConsent(page);
+    await waitForPlaybackRate(page, 2);
+
+    const state = await page.evaluate(() => {
+        const videos = Array.from(document.querySelectorAll('video')).map(video => ({
+            readyState: video.readyState,
+            playbackRate: video.playbackRate,
+            visible: video.getBoundingClientRect().width > 0,
+            inReel: Boolean(video.closest('#reel-video-renderer') || video.closest('ytd-reel-video-renderer')),
+        }));
+        const active = document.querySelector('#reel-video-renderer video') ||
+            Array.from(document.querySelectorAll('video')).find(video => video.readyState > 0 && video.getBoundingClientRect().width > 0);
+        return {
+            report: window.CY.inspect(),
+            activeRate: active?.playbackRate ?? null,
+            activeReadyState: active?.readyState ?? null,
+            videos,
+            store: window.__CY_E2E_getStore(),
+        };
+    });
+
+    expect(state.report.pageType).toBe('shorts');
+    expect(state.report.selectors.video).toBe(true);
+    expect(state.report.selectors.channelLink).toBe(false);
+    expect(state.report.features).toEqual({ playbackRate: true, perChannelSettings: false });
+    expect(state.activeReadyState).toBeGreaterThanOrEqual(1);
+    expect(state.activeRate).toBe(2);
+    expect(state.videos.some(video => video.visible && video.readyState >= 1 && video.playbackRate === 2)).toBe(true);
+    expect(Object.keys(state.store).filter(key => key.startsWith('CY_PLAYBACKRATE_'))).toEqual([]);
+    await context.close();
+});
+
+test('live page: live detection keeps playback at 1x and does not save live rate changes', async ({ browser }) => {
+    const context = await createYouTubeContext(browser);
+    const page = await context.newPage();
+
+    await gotoYouTube(page, LIVE_URL);
+    await page.waitForFunction(() => {
+        const video = document.querySelector('#movie_player video') || document.querySelector('video');
+        return Boolean(window.CY && video && video.readyState >= 1 && window.CY.inspect()?.features?.perChannelSettings);
+    }, null, { timeout: 60000 });
+    await page.waitForTimeout(1000);
+
+    const state = await page.evaluate(() => {
+        const player = document.getElementById('movie_player');
+        const video = document.querySelector('#movie_player video') || document.querySelector('video');
+        const data = player && typeof player.getVideoData === 'function' ? player.getVideoData() : null;
+        return {
+            url: location.href,
+            report: window.CY.inspect(),
+            playbackRate: video?.playbackRate ?? null,
+            duration: video?.duration ?? null,
+            isLiveFlag: data?.isLive ?? null,
+            isWindowedLiveFlag: data?.isWindowedLive ?? null,
+            liveBadgeCount: document.getElementsByClassName('ytp-live').length,
+            store: window.__CY_E2E_getStore(),
+        };
+    });
+
+    const hasLiveSignal = state.isLiveFlag === true || state.isWindowedLiveFlag === true ||
+        state.duration === Infinity || state.liveBadgeCount > 0;
+    test.skip(!hasLiveSignal, `Live URL is not currently live: ${LIVE_URL}`);
+
+    expect(state.report.pageType).toBe('standard');
+    expect(state.report.selectors).toEqual({ player: true, video: true, channelLink: true });
+    expect(state.report.features).toEqual({ playbackRate: true, perChannelSettings: true });
+    expect(state.playbackRate).toBe(1);
+
+    await page.waitForTimeout(1200);
+    await page.evaluate(() => {
+        const video = document.querySelector('#movie_player video') || document.querySelector('video');
+        video.playbackRate = 1.5;
+    });
+    await page.waitForTimeout(300);
+    const stored = await page.evaluate(() => window.__CY_E2E_getStore());
+    expect(Object.keys(stored).filter(key => key.startsWith('CY_PLAYBACKRATE_'))).toEqual([]);
+    await context.close();
+});
