@@ -49,13 +49,14 @@ npm test
 
 ```sh
 npm install
-npx playwright install chromium   # 初回のみ。システムの Chrome を使う場合は不要
 npm run test:e2e
 ```
 
-- デフォルトではシステムの Chrome を使用します（`CY_E2E_CHANNEL` で `chromium` などに変更可能）
+- デフォルトではシステムの Chrome を使用します（`CY_E2E_CHANNEL` で変更可能）
+- CI でも GitHub ランナーにインストール済みの Chrome を使用します
 - テスト対象 URL は `CY_E2E_VIDEO_URL` / `CY_E2E_SHORTS_SOURCE_URL` / `CY_E2E_LIVE_URL` で上書き可能
 - 実際の YouTube に接続するため、ネットワーク環境や広告・ログイン画面の影響を受けます
+- YouTube のボット確認や consent 画面が表示された場合は、原因が分かるメッセージを出して早めに失敗します
 - 検証内容:
   - 通常動画: `#movie_player` / video / `ytd-watch-flexy[video-id]` / チャンネルリンク / `getVideoData()` / `setPlaybackRate()` などの DOM・API 契約、2倍速適用、保存とリロード後の復元
   - Shorts: アクティブな動画要素の選択、2倍速適用、チャンネル別保存を行わないこと

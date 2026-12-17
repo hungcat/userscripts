@@ -101,11 +101,20 @@ async function getActiveVideoInfo(page) {
     });
 }
 
-async function waitForPlaybackRate(page, expected, timeout = 90000) {
+async function waitForPlaybackRate(page, expected, timeout = 60000) {
     const deadline = Date.now() + timeout;
     let lastState = null;
     while (Date.now() < deadline) {
         const state = await page.evaluate((rate) => {
+            const bodyText = (document.body?.innerText || '').slice(0, 3000);
+            const blocked = /Sign in to confirm you[’']re not a bot/i.test(bodyText)
+                ? 'bot-check'
+                : /Before you continue to YouTube/i.test(bodyText)
+                    ? 'consent'
+                    : null;
+            if (blocked) {
+                return { ok: false, blocked, url: location.href, title: document.title, bodyPreview: bodyText.slice(0, 300) };
+            }
             if (!window.CY) return { ok: false, reason: 'window.CY is not available' };
             const onShorts = location.pathname.startsWith('/shorts/');
             const video = onShorts
@@ -119,9 +128,15 @@ async function waitForPlaybackRate(page, expected, timeout = 90000) {
                 playbackRate: video?.playbackRate ?? null,
                 readyState: video?.readyState ?? null,
                 duration: video?.duration ?? null,
+                url: location.href,
+                title: document.title,
+                bodyPreview: bodyText.slice(0, 300),
             };
         }, expected);
         lastState = state;
+        if (state.blocked) {
+            throw new Error(`YouTube blocked automated playback (${state.blocked}) at ${state.url} [${state.title}]: ${state.bodyPreview}`);
+        }
         if (state.ok) return;
 
         const skip = page.locator('.ytp-skip-ad-button, .ytp-ad-skip-button, button.ytp-skip-ad-button');
@@ -220,11 +235,31 @@ test('shorts page: script targets the active reel video and applies 2x without p
 
     await gotoYouTube(page, SHORTS_SOURCE_URL);
     await dismissConsent(page);
-    const shortUrl = await page.waitForFunction(() => {
-        const anchors = Array.from(document.querySelectorAll('a[href^="/shorts/"]'));
-        const href = anchors.map(anchor => anchor.getAttribute('href')).find(value => /^\/shorts\/[A-Za-z0-9_-]{6,}/.test(value || ''));
-        return href ? new URL(href, location.origin).href : null;
-    }, null, { timeout: 45000 }).then(handle => handle.jsonValue());
+    let shortUrl = null;
+    const shortDeadline = Date.now() + 30000;
+    while (Date.now() < shortDeadline) {
+        const result = await page.evaluate(() => {
+            const bodyText = (document.body?.innerText || '').slice(0, 3000);
+            const blocked = /Sign in to confirm you[’']re not a bot/i.test(bodyText)
+                ? 'bot-check'
+                : /Before you continue to YouTube/i.test(bodyText)
+                    ? 'consent'
+                    : null;
+            const anchors = Array.from(document.querySelectorAll('a[href^="/shorts/"]'));
+            const href = anchors.map(anchor => anchor.getAttribute('href'))
+                .find(value => /^\/shorts\/[A-Za-z0-9_-]{6,}/.test(value || ''));
+            return { blocked, href: href ? new URL(href, location.origin).href : null, url: location.href };
+        });
+        if (result.blocked) {
+            throw new Error(`YouTube blocked automated playback (${result.blocked}) at ${result.url}`);
+        }
+        if (result.href) {
+            shortUrl = result.href;
+            break;
+        }
+        await page.waitForTimeout(500);
+    }
+    if (!shortUrl) throw new Error(`Could not find a Shorts link at ${SHORTS_SOURCE_URL}`);
 
     await page.goto(shortUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await dismissConsent(page);
@@ -264,10 +299,37 @@ test('live page: live detection keeps playback at 1x and does not save live rate
     const page = await context.newPage();
 
     await gotoYouTube(page, LIVE_URL);
-    await page.waitForFunction(() => {
-        const video = document.querySelector('#movie_player video') || document.querySelector('video');
-        return Boolean(window.CY && video && video.readyState >= 1 && window.CY.inspect()?.features?.perChannelSettings);
-    }, null, { timeout: 60000 });
+    const liveDeadline = Date.now() + 60000;
+    let liveReady = false;
+    let liveLast = null;
+    while (Date.now() < liveDeadline) {
+        const result = await page.evaluate(() => {
+            const bodyText = (document.body?.innerText || '').slice(0, 3000);
+            const blocked = /Sign in to confirm you[’']re not a bot/i.test(bodyText)
+                ? 'bot-check'
+                : /Before you continue to YouTube/i.test(bodyText)
+                    ? 'consent'
+                    : null;
+            const video = document.querySelector('#movie_player video') || document.querySelector('video');
+            return {
+                blocked,
+                ready: Boolean(window.CY && video && video.readyState >= 1 && window.CY.inspect()?.features?.perChannelSettings),
+                url: location.href,
+                title: document.title,
+                bodyPreview: bodyText.slice(0, 300),
+            };
+        });
+        liveLast = result;
+        if (result.blocked) {
+            throw new Error(`YouTube blocked automated playback (${result.blocked}) at ${result.url} [${result.title}]: ${result.bodyPreview}`);
+        }
+        if (result.ready) {
+            liveReady = true;
+            break;
+        }
+        await page.waitForTimeout(500);
+    }
+    if (!liveReady) throw new Error(`Live page did not become ready at ${LIVE_URL}: ${JSON.stringify(liveLast)}`);
     await page.waitForTimeout(1000);
 
     const state = await page.evaluate(() => {
