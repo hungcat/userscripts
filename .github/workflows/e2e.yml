@@ -26,6 +26,14 @@ jobs:
         env:
           CY_E2E_CHANNEL: chrome
       - if: failure()
+        run: |
+          for f in test-results/*/error-context.md; do
+            [ -f "$f" ] || continue
+            title=$(basename "$(dirname "$f")")
+            msg=$(awk '/^# Error details/{flag=1;next}/^# Page snapshot/{flag=0}flag' "$f" | tr '\r\n' '  ' | cut -c1-2000)
+            echo "::error title=${title}::${msg}"
+          done
+      - if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: playwright-results
