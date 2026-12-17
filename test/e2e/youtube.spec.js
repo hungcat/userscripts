@@ -101,42 +101,53 @@ async function getActiveVideoInfo(page) {
     });
 }
 
+function skipIfBlocked(state) {
+    if (!state.blocked) return;
+    test.skip(true, `YouTube blocked automated playback (${state.blocked}) at ${state.url} [${state.title}]`);
+}
+
+async function readPlaybackState(page, expected) {
+    return page.evaluate((rate) => {
+        const bodyText = (document.body?.innerText || '').slice(0, 3000);
+        const blocked = /Sign in to confirm you[’']re not a bot/i.test(bodyText)
+            ? 'bot-check'
+            : /Before you continue to YouTube/i.test(bodyText)
+                ? 'consent'
+                : null;
+        if (blocked) {
+            return { ok: false, blocked, url: location.href, title: document.title, bodyPreview: bodyText.slice(0, 300) };
+        }
+        if (!window.CY) return { ok: false, reason: 'window.CY is not available' };
+        const onShorts = location.pathname.startsWith('/shorts/');
+        const video = onShorts
+            ? (document.querySelector('#reel-video-renderer video') ||
+                Array.from(document.querySelectorAll('video')).find(v => v.readyState > 0 && v.getBoundingClientRect().width > 0))
+            : (document.querySelector('#movie_player video') || document.querySelector('video'));
+        const isAd = Boolean(document.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytp-ad-player-overlay-layout'));
+        const unavailable = onShorts && !video?.readyState
+            ? /Video unavailable|This video isn't available anymore|This video is unavailable/i.test(bodyText)
+            : false;
+        return {
+            ok: Boolean(video && video.readyState >= 1 && Math.abs(video.playbackRate - rate) < 0.001 && (onShorts || (!isAd && !unavailable))),
+            unavailable,
+            isAd,
+            playbackRate: video?.playbackRate ?? null,
+            readyState: video?.readyState ?? null,
+            duration: video?.duration ?? null,
+            url: location.href,
+            title: document.title,
+            bodyPreview: bodyText.slice(0, 300),
+        };
+    }, expected);
+}
+
 async function waitForPlaybackRate(page, expected, timeout = 60000) {
     const deadline = Date.now() + timeout;
     let lastState = null;
     while (Date.now() < deadline) {
-        const state = await page.evaluate((rate) => {
-            const bodyText = (document.body?.innerText || '').slice(0, 3000);
-            const blocked = /Sign in to confirm you[’']re not a bot/i.test(bodyText)
-                ? 'bot-check'
-                : /Before you continue to YouTube/i.test(bodyText)
-                    ? 'consent'
-                    : null;
-            if (blocked) {
-                return { ok: false, blocked, url: location.href, title: document.title, bodyPreview: bodyText.slice(0, 300) };
-            }
-            if (!window.CY) return { ok: false, reason: 'window.CY is not available' };
-            const onShorts = location.pathname.startsWith('/shorts/');
-            const video = onShorts
-                ? (document.querySelector('#reel-video-renderer video') ||
-                    Array.from(document.querySelectorAll('video')).find(v => v.readyState > 0 && v.getBoundingClientRect().width > 0))
-                : (document.querySelector('#movie_player video') || document.querySelector('video'));
-            const isAd = Boolean(document.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytp-ad-player-overlay-layout'));
-            return {
-                ok: Boolean(video && video.readyState >= 1 && Math.abs(video.playbackRate - rate) < 0.001 && (onShorts || !isAd)),
-                isAd,
-                playbackRate: video?.playbackRate ?? null,
-                readyState: video?.readyState ?? null,
-                duration: video?.duration ?? null,
-                url: location.href,
-                title: document.title,
-                bodyPreview: bodyText.slice(0, 300),
-            };
-        }, expected);
+        const state = await readPlaybackState(page, expected);
         lastState = state;
-        if (state.blocked) {
-            throw new Error(`YouTube blocked automated playback (${state.blocked}) at ${state.url} [${state.title}]: ${state.bodyPreview}`);
-        }
+        skipIfBlocked(state);
         if (state.ok) return;
 
         const skip = page.locator('.ytp-skip-ad-button, .ytp-ad-skip-button, button.ytp-skip-ad-button');
@@ -235,8 +246,9 @@ test('shorts page: script targets the active reel video and applies 2x without p
 
     await gotoYouTube(page, SHORTS_SOURCE_URL);
     await dismissConsent(page);
-    let shortUrl = null;
-    const shortDeadline = Date.now() + 30000;
+    let shortUrls = [];
+    const collectStart = Date.now();
+    const shortDeadline = collectStart + 30000;
     while (Date.now() < shortDeadline) {
         const result = await page.evaluate(() => {
             const bodyText = (document.body?.innerText || '').slice(0, 3000);
@@ -245,25 +257,45 @@ test('shorts page: script targets the active reel video and applies 2x without p
                 : /Before you continue to YouTube/i.test(bodyText)
                     ? 'consent'
                     : null;
-            const anchors = Array.from(document.querySelectorAll('a[href^="/shorts/"]'));
-            const href = anchors.map(anchor => anchor.getAttribute('href'))
-                .find(value => /^\/shorts\/[A-Za-z0-9_-]{6,}/.test(value || ''));
-            return { blocked, href: href ? new URL(href, location.origin).href : null, url: location.href };
+            const hrefs = Array.from(new Set(Array.from(document.querySelectorAll('a[href^="/shorts/"]'))
+                .map(anchor => anchor.getAttribute('href'))
+                .filter(value => /^\/shorts\/[A-Za-z0-9_-]{6,}/.test(value || ''))
+                .map(value => new URL(value, location.origin).href)));
+            return { blocked, hrefs, url: location.href, title: document.title };
         });
-        if (result.blocked) {
-            throw new Error(`YouTube blocked automated playback (${result.blocked}) at ${result.url}`);
+        skipIfBlocked(result);
+        if (result.hrefs.length) {
+            shortUrls = result.hrefs.slice(0, 5);
         }
-        if (result.href) {
-            shortUrl = result.href;
+        if (result.hrefs.length >= 5 || (result.hrefs.length >= 1 && Date.now() - collectStart > 8000)) {
             break;
         }
         await page.waitForTimeout(500);
     }
-    if (!shortUrl) throw new Error(`Could not find a Shorts link at ${SHORTS_SOURCE_URL}`);
+    if (!shortUrls.length) throw new Error(`Could not find a Shorts link at ${SHORTS_SOURCE_URL}`);
 
-    await page.goto(shortUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
-    await dismissConsent(page);
-    await waitForPlaybackRate(page, 2);
+    let played = false;
+    let lastShortFailure = null;
+    for (const shortUrl of shortUrls) {
+        await page.goto(shortUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
+        await dismissConsent(page);
+        const deadline = Date.now() + 20000;
+        let state = null;
+        while (Date.now() < deadline) {
+            state = await readPlaybackState(page, 2);
+            skipIfBlocked(state);
+            if (state.ok || state.unavailable) break;
+            await page.waitForTimeout(500);
+        }
+        if (state?.ok) {
+            played = true;
+            break;
+        }
+        lastShortFailure = { url: shortUrl, state };
+    }
+    if (!played) {
+        throw new Error(`Could not play any Shorts candidate from ${SHORTS_SOURCE_URL}: ${JSON.stringify(lastShortFailure)}`);
+    }
 
     const state = await page.evaluate(() => {
         const videos = Array.from(document.querySelectorAll('video')).map(video => ({
@@ -320,9 +352,7 @@ test('live page: live detection keeps playback at 1x and does not save live rate
             };
         });
         liveLast = result;
-        if (result.blocked) {
-            throw new Error(`YouTube blocked automated playback (${result.blocked}) at ${result.url} [${result.title}]: ${result.bodyPreview}`);
-        }
+        skipIfBlocked(result);
         if (result.ready) {
             liveReady = true;
             break;
