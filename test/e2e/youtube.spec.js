@@ -275,7 +275,7 @@ test('shorts page: script targets the active reel video and applies 2x without p
     if (!shortUrls.length) throw new Error(`Could not find a Shorts link at ${SHORTS_SOURCE_URL}`);
 
     let played = false;
-    let lastShortFailure = null;
+    const shortFailures = [];
     for (const shortUrl of shortUrls) {
         await page.goto(shortUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
         await dismissConsent(page);
@@ -291,10 +291,13 @@ test('shorts page: script targets the active reel video and applies 2x without p
             played = true;
             break;
         }
-        lastShortFailure = { url: shortUrl, state };
+        shortFailures.push({ url: shortUrl, state });
     }
     if (!played) {
-        throw new Error(`Could not play any Shorts candidate from ${SHORTS_SOURCE_URL}: ${JSON.stringify(lastShortFailure)}`);
+        if (shortFailures.length && shortFailures.every(failure => failure.state?.unavailable)) {
+            test.skip(true, `All Shorts candidates were unavailable from this network: ${shortFailures.map(failure => failure.url).join(', ')}`);
+        }
+        throw new Error(`Could not play any Shorts candidate from ${SHORTS_SOURCE_URL}: ${JSON.stringify(shortFailures[shortFailures.length - 1])}`);
     }
 
     const state = await page.evaluate(() => {
