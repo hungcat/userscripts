@@ -70,6 +70,7 @@ npm run test:e2e
 - 実際の YouTube に接続するため、ネットワーク環境や広告・ログイン画面の影響を受けます
 - YouTube のボット確認（「Sign in to confirm you're not a bot」）や consent 画面が表示された場合、そのテストは理由を表示してスキップします（GitHub Actions などのデータセンター IP で発生することがあります）
 - Shorts は複数の候補を試し、地域制限などで再生できない動画は飛ばします（すべて再生できない場合は理由を表示してスキップ）
+- ライブページが地域制限などで `Video unavailable` / `This content isn't available` を返した場合も、理由を表示してスキップします
 - 検証内容:
   - 通常動画: `#movie_player` / video / `ytd-watch-flexy[video-id]` / チャンネルリンク / `getVideoData()` / `setPlaybackRate()` などの DOM・API 契約、2倍速適用、保存とリロード後の復元
   - Shorts: アクティブな動画要素の選択、2倍速適用、チャンネル別保存を行わないこと

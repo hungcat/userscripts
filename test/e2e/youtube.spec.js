@@ -377,9 +377,11 @@ test('live page: live detection keeps playback at 1x and does not save live rate
                 : /Before you continue to YouTube/i.test(bodyText)
                     ? 'consent'
                     : null;
+            const unavailable = /Video unavailable|This content isn't available/i.test(bodyText);
             const video = document.querySelector('#movie_player video') || document.querySelector('video');
             return {
                 blocked,
+                unavailable,
                 ready: Boolean(window.CY && video && video.readyState >= 1 && window.CY.inspect()?.features?.perChannelSettings),
                 url: location.href,
                 title: document.title,
@@ -388,6 +390,9 @@ test('live page: live detection keeps playback at 1x and does not save live rate
         });
         liveLast = result;
         skipIfBlocked(result);
+        if (result.unavailable) {
+            test.skip(true, `Live page is unavailable from this network at ${result.url} [${result.title}]: ${result.bodyPreview}`);
+        }
         if (result.ready) {
             liveReady = true;
             break;
