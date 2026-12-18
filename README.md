@@ -24,7 +24,19 @@ Tampermonkey または Violentmonkey でインストールしてください。�
 
 ### デバッグ
 
-ブラウザのコンソールから `window.CY.inspect()` を実行すると、現在ページの DOM 互換性レポートを確認できます。`window.__CY_DEBUG__ = true` を設定すると、互換性レポートがコンソールに出力されます。
+不具合かなと思ったときは、ブラウザの Developer tools コンソールから `window.CY.diagnose()` を実行すると、現在開いている YouTube ページをその場で診断できます。
+
+```js
+CY.diagnose()                  // 結果をテーブル表示し、レポートオブジェクトを返す
+console.table(CY.diagnose().checks)
+copy(CY.diagnose())            // Chrome DevTools なら JSON としてコピー
+```
+
+- **読み取り専用**です。再生速度や保存済みのチャンネル別設定は変更しません
+- `ok: true` でも警告（`warnings`）が含まれる場合があります。`ok: false` はプレイヤー API や DOM の互換性が崩れている可能性があるエラーです
+- 主な確認内容: `#movie_player` と player API、アクティブな `video`、`ytd-watch-flexy[video-id]`、URL・video-id・player の一致、チャンネルリンクと作者名の一致、Shorts の動画選択、ライブ判定、期待再生速度と実際の `playbackRate`、`ratechange` リスナーの装着
+- 広告再生中、動画の読み込み中、YouTube のボット確認・consent 画面、速度適用直後のガード中はエラーではなく警告として表示されます
+- 以前の軽量な互換性レポートは `window.CY.inspect()` で引き続き確認できます。`window.__CY_DEBUG__ = true` を設定すると、ページ読み込み時の互換性レポートがコンソールに出力されます
 
 ### 開発
 

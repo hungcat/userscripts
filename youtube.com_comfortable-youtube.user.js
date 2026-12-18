@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Comfortable YouTube
 // @namespace    https://github.com/hungcat/userscripts/
-// @version      0.8.0
+// @version      0.9.0
 // @description  Remember playback speed for each channel and make YouTube more comfortable to watch
 // @author       hungcat
 // @match        *://www.youtube.com/*
@@ -51,6 +51,7 @@
     unsafeWindow.CY = Object.freeze({
         version: VERSION,
         inspect: inspectCompatibility,
+        diagnose: diagnoseCompatibility,
     });
 
     function cleanup() {
@@ -174,14 +175,18 @@
         }
     }
 
+    function getActiveReelVideoId() {
+        const activeReel = d.querySelector('ytd-reel-video-renderer[is-active]');
+        return activeReel && (activeReel.getAttribute('video-id') || activeReel.getAttribute('data-video-id')) || null;
+    }
+
     function isVideoContextCurrent(api) {
         const pageType = getPageType();
         if (!pageType) return false;
         const urlVideoId = getCurrentVideoId();
         if (pageType === 'shorts') {
             if (!urlVideoId) return true;
-            const activeReel = d.querySelector('ytd-reel-video-renderer[is-active]');
-            const activeId = activeReel && (activeReel.getAttribute('video-id') || activeReel.getAttribute('data-video-id'));
+            const activeId = getActiveReelVideoId();
             return !activeId || activeId === urlVideoId;
         }
         const flexyVideoId = getFlexyVideoId();
@@ -232,6 +237,199 @@
         }
         if (window.__CY_DEBUG__) console.info('[CY] compatibility report', report);
         return report;
+    }
+
+    function getDiagnosisVideoData(api) {
+        if (!api || typeof api.getVideoData !== 'function') return null;
+        try {
+            const data = api.getVideoData();
+            return data && typeof data === 'object' ? data : null;
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function getDiagnosisOwnerText() {
+        const channelName = d.querySelector('ytd-video-owner-renderer #channel-name');
+        if (channelName && channelName.textContent) {
+            return String(channelName.textContent).replace(/\s+/g, ' ').trim();
+        }
+        const ownerLink = d.querySelector('ytd-video-owner-renderer > a');
+        return ownerLink && ownerLink.textContent
+            ? String(ownerLink.textContent).replace(/\s+/g, ' ').trim()
+            : '';
+    }
+
+    function addDiagnosisCheck(checks, id, ok, severity, detail) {
+        checks.push({ id, ok: Boolean(ok), severity, detail });
+    }
+
+    function diagnoseCompatibility() {
+        const checks = [];
+        const pageType = getPageType();
+
+        if (!pageType) {
+            addDiagnosisCheck(checks, 'page', false, 'error', `Unsupported page: ${window.location.pathname}`);
+        } else {
+            const shorts = pageType === 'shorts';
+            const api = YT.getAPI();
+            const video = YT.getVideo();
+            const videoData = getDiagnosisVideoData(api);
+
+            addDiagnosisCheck(checks, 'page', true, 'error', `${shorts ? 'Shorts' : 'Watch/Live'} page`);
+
+            const body = d.body;
+            const bodyText = body && typeof body.innerText === 'string' ? body.innerText.slice(0, 5000) : '';
+            if (/Sign in to confirm you[’']re not a bot/i.test(bodyText)) {
+                addDiagnosisCheck(checks, 'environment', false, 'warn', 'YouTube is showing a bot-check page; sign in or try again later.');
+            } else if (/Before you continue to YouTube/i.test(bodyText)) {
+                addDiagnosisCheck(checks, 'environment', false, 'warn', 'YouTube consent page is showing; accept or decline it first.');
+            }
+            if (d.querySelector('.ad-showing, .ytp-ad-player-overlay, .ytp-ad-player-overlay-layout')) {
+                addDiagnosisCheck(checks, 'ad', false, 'warn', 'Advertisement is showing; playback rate changes may be delayed.');
+            }
+
+            if (!shorts) {
+                addDiagnosisCheck(checks, 'player', Boolean(api), 'error', api ? '#movie_player found' : '#movie_player not found');
+                if (api) {
+                    const hasSetPlaybackRate = typeof api.setPlaybackRate === 'function';
+                    const hasGetVideoData = typeof api.getVideoData === 'function';
+                    const hasGetDuration = typeof api.getDuration === 'function';
+                    addDiagnosisCheck(checks, 'player.setPlaybackRate', hasSetPlaybackRate, 'error',
+                        hasSetPlaybackRate ? 'function available' : 'missing');
+                    addDiagnosisCheck(checks, 'player.getVideoData', hasGetVideoData, 'error',
+                        hasGetVideoData ? (videoData ? `video_id=${videoData.video_id || 'unknown'}` : 'returned no data') : 'missing');
+                    addDiagnosisCheck(checks, 'player.getDuration', hasGetDuration, 'warn',
+                        hasGetDuration ? 'function available' : 'missing (falling back to video duration/badge)');
+                }
+            }
+
+            if (!video) {
+                addDiagnosisCheck(checks, 'video', false, 'error', 'Active video element not found');
+            } else {
+                addDiagnosisCheck(checks, 'video', true, 'error', `Active video found (readyState=${video.readyState})`);
+                if (!(video.readyState >= 1)) {
+                    addDiagnosisCheck(checks, 'video-ready', false, 'warn', `Video metadata is not loaded yet (readyState=${video.readyState})`);
+                }
+            }
+
+            if (!shorts) {
+                const flexyVideoId = getFlexyVideoId();
+                addDiagnosisCheck(checks, 'flexy-video-id', Boolean(flexyVideoId), 'warn',
+                    flexyVideoId ? `ytd-watch-flexy[video-id]=${flexyVideoId}` : 'ytd-watch-flexy[video-id] not found');
+            }
+
+            const contextCurrent = isVideoContextCurrent(api);
+            let contextDetail = `url=${getCurrentVideoId() || 'none'}, flexy=${getFlexyVideoId() || 'none'}, player=${getPlayerVideoId(api) || 'none'}`;
+            if (shorts) contextDetail += `, activeReel=${getActiveReelVideoId() || 'none'}`;
+            addDiagnosisCheck(checks, 'context-sync', contextCurrent, 'error', contextDetail);
+
+            if (!shorts) {
+                const channelId = YT.getChannelID();
+                const ownerLink = d.querySelector('ytd-video-owner-renderer > a');
+                addDiagnosisCheck(checks, 'channel-link', Boolean(channelId), 'error',
+                    channelId ? `channel=${channelId}${ownerLink ? '' : ' (fallback selector)'}` : 'YouTube channel link not found');
+                if (channelId && !ownerLink) {
+                    addDiagnosisCheck(checks, 'owner-selector', false, 'warn', 'ytd-video-owner-renderer > a not found; fallback link selector used');
+                }
+                if (channelId) {
+                    const synced = YT.isOwnerLinkSynced(api, false);
+                    const ownerText = getDiagnosisOwnerText();
+                    const author = videoData && videoData.author ? String(videoData.author).trim() : '';
+                    const recentNavigation = Date.now() - contextUpdatedAt < OWNER_SYNC_GRACE_MS;
+                    addDiagnosisCheck(checks, 'channel-sync', synced, recentNavigation ? 'warn' : 'error',
+                        `owner="${ownerText}", author="${author}"${recentNavigation ? ' (navigation in progress?)' : ''}`);
+                }
+            } else if (video) {
+                const reelVideo = d.querySelector('#reel-video-renderer video, ytd-reel-video-renderer[is-active] video');
+                addDiagnosisCheck(checks, 'shorts-video', Boolean(reelVideo), 'warn',
+                    reelVideo ? 'Active Shorts reel video found' : 'Reel selector not found; fallback video used');
+            }
+
+            if (video) {
+                const live = YT.isLive(video, api);
+                addDiagnosisCheck(checks, 'live', true, 'error', live ? 'Live stream detected (1x enforced)' : 'Not a live stream');
+
+                const key = getPlaybackRateKey();
+                const savedRate = key ? GM_getValue(key, 2) : 2;
+                const expectedRate = resolvePlaybackRate(key, live, savedRate);
+                const actualRate = video.playbackRate;
+                const matches = Math.abs(actualRate - expectedRate) < 0.001;
+                const guarded = Boolean(rateChangeGuard && rateChangeGuard.key === key);
+                let severity = 'error';
+                let detail = `expected=${expectedRate}, actual=${actualRate}`;
+                if (key) detail += `, key=${key}`;
+                if (live) {
+                    detail += ', live=true';
+                } else if (key) {
+                    detail += `, saved=${savedRate}`;
+                }
+                if (!matches) {
+                    if (guarded) {
+                        severity = 'warn';
+                        detail += ' (rate-change guard active)';
+                    } else if (!(video.readyState >= 1)) {
+                        severity = 'warn';
+                        detail += ' (video metadata not loaded)';
+                    }
+                }
+                addDiagnosisCheck(checks, 'playback-rate', matches, severity, detail);
+
+                if (key && !live) {
+                    const numericSaved = Number(savedRate);
+                    if (!Number.isFinite(numericSaved) || numericSaved <= 0) {
+                        addDiagnosisCheck(checks, 'saved-rate', false, 'warn',
+                            `Invalid saved rate for ${key}: ${JSON.stringify(savedRate)} (using 2x)`);
+                    }
+                }
+
+                const listenerAttached = Boolean(video.dataset && video.dataset.CY_SETRATECHANGE === '1');
+                if (listenerAttached) {
+                    addDiagnosisCheck(checks, 'rate-listener', true, 'error', 'ratechange listener attached');
+                } else {
+                    const playerReadyNow = isPlayerReady();
+                    addDiagnosisCheck(checks, 'rate-listener', false, playerReadyNow ? 'error' : 'warn',
+                        playerReadyNow ? 'ratechange listener is missing' : 'ratechange listener not attached yet (player setup pending)');
+                }
+            }
+        }
+
+        const report = finalizeDiagnosis(checks, pageType);
+        logDiagnosis(report);
+        return report;
+    }
+
+    function finalizeDiagnosis(checks, pageType) {
+        const errors = checks.filter(check => !check.ok && check.severity === 'error').length;
+        const warnings = checks.filter(check => !check.ok && check.severity === 'warn').length;
+        const passed = checks.filter(check => check.ok).length;
+        return {
+            ok: errors === 0,
+            version: VERSION,
+            url: window.location.href,
+            pageType: pageType === 'shorts' ? 'shorts' : (pageType ? 'standard' : null),
+            summary: { passed, warnings, errors },
+            checks,
+        };
+    }
+
+    function logDiagnosis(report) {
+        if (typeof console === 'undefined' || !console) return;
+        const failed = report.checks.filter(check => !check.ok);
+        const status = report.ok ? (report.summary.warnings ? 'OK with warnings' : 'OK') : 'issues found';
+        if (typeof console.groupCollapsed === 'function' && typeof console.table === 'function' && typeof console.groupEnd === 'function') {
+            console.groupCollapsed(`[CY] diagnose: ${status} (passed=${report.summary.passed}, warnings=${report.summary.warnings}, errors=${report.summary.errors})`);
+            console.table(report.checks);
+            failed.forEach(check => {
+                const logger = check.severity === 'error' && typeof console.error === 'function'
+                    ? console.error
+                    : (typeof console.warn === 'function' ? console.warn : null);
+                if (logger) logger(`[CY] ${check.id}: ${check.detail}`);
+            });
+            console.groupEnd();
+        } else if (typeof console.info === 'function') {
+            console.info('[CY] diagnose', report);
+        }
     }
 
     function scheduleCompatibilityCheck() {

@@ -116,6 +116,9 @@ function createHarness(options = {}) {
     };
 
     const document = {
+        body: {
+            innerText: options.bodyText || '',
+        },
         addEventListener(type, fn) {
             (documentListeners[type] || (documentListeners[type] = [])).push(fn);
         },
@@ -133,6 +136,7 @@ function createHarness(options = {}) {
             if (selector === 'ytd-video-owner-renderer > a') return env.ownerLink;
             if (selector === 'ytd-video-owner-renderer #channel-name') return channelName;
             if (selector === 'ytd-reel-video-renderer[is-active]') return env.activeReel;
+            if (selector === '#reel-video-renderer video, ytd-reel-video-renderer[is-active] video') return env.video;
             return null;
         },
         querySelectorAll(selector) {
@@ -221,16 +225,149 @@ function createHarness(options = {}) {
     return { env, video, player, store, commands, alerts, advance, context };
 }
 
-test('exposes metadata version and a minimal debug API without production self-tests', () => {
+test('exposes metadata version and read-only diagnostics without production self-tests', () => {
     const h = createHarness();
     assert.match(metadataVersion, /^\d+\.\d+\.\d+$/);
     assert.equal(h.context.unsafeWindow.CY.version, metadataVersion);
     assert.equal(typeof h.context.unsafeWindow.CY.inspect, 'function');
+    assert.equal(typeof h.context.unsafeWindow.CY.diagnose, 'function');
     assert.equal(h.context.unsafeWindow.CY.runTests, undefined);
     const report = h.context.unsafeWindow.CY.inspect();
     assert.equal(report.version, metadataVersion);
     assert.equal(report.pageType, 'standard');
     assert.equal(report.selectors.channelLink, true);
+});
+
+function indexChecks(report) {
+    return Object.fromEntries(report.checks.map(check => [check.id, check]));
+}
+
+test('diagnose reports a compatible watch page without mutating playback or storage', () => {
+    const h = createHarness({ store: {} });
+    const initialStore = new Map(h.store);
+    const report = h.context.unsafeWindow.CY.diagnose();
+
+    assert.equal(report.ok, true);
+    assert.equal(report.version, metadataVersion);
+    assert.equal(report.pageType, 'standard');
+    assert.equal(report.summary.errors, 0);
+    assert.equal(report.summary.warnings, 0);
+    const checks = indexChecks(report);
+    for (const id of [
+        'page',
+        'player',
+        'player.setPlaybackRate',
+        'player.getVideoData',
+        'player.getDuration',
+        'video',
+        'flexy-video-id',
+        'context-sync',
+        'channel-link',
+        'channel-sync',
+        'live',
+        'playback-rate',
+        'rate-listener',
+    ]) {
+        assert.ok(checks[id], `missing check: ${id}`);
+        assert.equal(checks[id].ok, true, `${id}: ${checks[id].detail}`);
+    }
+    assert.match(checks['playback-rate'].detail, /expected=2, actual=2/);
+    assert.equal(h.video.playbackRate, 2);
+    assert.deepEqual(h.store, initialStore);
+    assert.deepEqual(h.player.calls, [2]);
+});
+
+test('diagnose reports a missing player and unapplied rate as errors', () => {
+    const h = createHarness({ apiEnabled: false });
+    const report = h.context.unsafeWindow.CY.diagnose();
+
+    assert.equal(report.ok, false);
+    const checks = indexChecks(report);
+    assert.equal(checks.player.ok, false);
+    assert.equal(checks.player.severity, 'error');
+    assert.equal(checks['playback-rate'].ok, false);
+    assert.equal(checks['playback-rate'].severity, 'error');
+    assert.equal(checks['rate-listener'].ok, false);
+    assert.equal(checks['rate-listener'].severity, 'warn');
+});
+
+test('diagnose treats the active Shorts video as compatible without the player', () => {
+    const h = createHarness({
+        url: 'https://www.youtube.com/shorts/SHORT_1',
+        apiEnabled: false,
+    });
+    const report = h.context.unsafeWindow.CY.diagnose();
+
+    assert.equal(report.ok, true);
+    assert.equal(report.pageType, 'shorts');
+    const checks = indexChecks(report);
+    assert.equal(checks.player, undefined);
+    assert.equal(checks['shorts-video'].ok, true);
+    assert.equal(checks['playback-rate'].ok, true);
+    assert.match(checks['playback-rate'].detail, /expected=2, actual=2/);
+    assert.equal(checks['rate-listener'].ok, true);
+});
+
+test('diagnose reports live streams as 1x and keeps saved rates untouched', () => {
+    const h = createHarness({
+        liveFlag: true,
+        duration: 120,
+        initialRate: 2,
+        store: { CY_PLAYBACKRATE_UC_A: 1.5 },
+        ownerHref: 'https://www.youtube.com/channel/UC_A',
+        ownerText: 'Channel A',
+        author: 'Channel A',
+    });
+    const report = h.context.unsafeWindow.CY.diagnose();
+
+    assert.equal(report.ok, true);
+    const checks = indexChecks(report);
+    assert.equal(checks.live.ok, true);
+    assert.match(checks.live.detail, /Live stream detected/);
+    assert.equal(checks['playback-rate'].ok, true);
+    assert.match(checks['playback-rate'].detail, /expected=1, actual=1/);
+    assert.equal(h.store.get('CY_PLAYBACKRATE_UC_A'), 1.5);
+});
+
+test('diagnose reports a guarded rate mismatch as a warning', () => {
+    const h = createHarness({ store: {} });
+    h.video.playbackRate = 1.5;
+    const report = h.context.unsafeWindow.CY.diagnose();
+
+    assert.equal(report.ok, true);
+    const checks = indexChecks(report);
+    assert.equal(checks['playback-rate'].ok, false);
+    assert.equal(checks['playback-rate'].severity, 'warn');
+    assert.match(checks['playback-rate'].detail, /expected=2, actual=1\.5/);
+    assert.match(checks['playback-rate'].detail, /guard active/);
+    assert.equal(h.store.size, 0);
+});
+
+test('diagnose warns when YouTube shows a bot check or navigation is still syncing', () => {
+    const bot = createHarness({ bodyText: 'Sign in to confirm you\u2019re not a bot' });
+    const botReport = bot.context.unsafeWindow.CY.diagnose();
+    const botChecks = indexChecks(botReport);
+    assert.equal(botChecks.environment.ok, false);
+    assert.equal(botChecks.environment.severity, 'warn');
+
+    const mismatch = createHarness({ ownerText: 'Channel A', author: 'Channel B' });
+    const mismatchReport = mismatch.context.unsafeWindow.CY.diagnose();
+    const mismatchChecks = indexChecks(mismatchReport);
+    assert.equal(mismatchChecks['channel-sync'].ok, false);
+    assert.equal(mismatchChecks['channel-sync'].severity, 'warn');
+    assert.match(mismatchChecks['channel-sync'].detail, /owner="Channel A", author="Channel B"/);
+});
+
+test('diagnose reports unsupported pages without throwing', () => {
+    const h = createHarness({ url: 'https://www.youtube.com/feed/subscriptions' });
+    const report = h.context.unsafeWindow.CY.diagnose();
+
+    assert.equal(report.ok, false);
+    assert.equal(report.pageType, null);
+    assert.equal(report.checks.length, 1);
+    assert.equal(report.checks[0].id, 'page');
+    assert.equal(report.checks[0].ok, false);
+    assert.equal(report.checks[0].severity, 'error');
 });
 
 test('restores saved per-channel speed and persists later user changes', () => {

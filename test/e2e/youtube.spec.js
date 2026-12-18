@@ -183,6 +183,7 @@ test('watch page: DOM contract, default 2x, per-channel persistence and reload r
 
         return {
             report: window.CY.inspect(),
+            diagnosis: window.CY.diagnose(),
             hasPlayer: Boolean(player),
             setPlaybackRate: typeof player?.setPlaybackRate,
             getVideoData: typeof player?.getVideoData,
@@ -203,6 +204,21 @@ test('watch page: DOM contract, default 2x, per-channel persistence and reload r
     expect(initial.report.pageType).toBe('standard');
     expect(initial.report.selectors).toEqual({ player: true, video: true, channelLink: true });
     expect(initial.report.features).toEqual({ playbackRate: true, perChannelSettings: true });
+    expect(initial.diagnosis.ok).toBe(true);
+    expect(initial.diagnosis.version).toBe(metadataVersion);
+    expect(initial.diagnosis.pageType).toBe('standard');
+    expect(initial.diagnosis.summary.errors).toBe(0);
+    const initialDiagnosisChecks = Object.fromEntries(initial.diagnosis.checks.map(check => [check.id, check]));
+    expect(initialDiagnosisChecks.player?.ok).toBe(true);
+    expect(initialDiagnosisChecks['player.setPlaybackRate']?.ok).toBe(true);
+    expect(initialDiagnosisChecks['player.getVideoData']?.ok).toBe(true);
+    expect(initialDiagnosisChecks.video?.ok).toBe(true);
+    expect(initialDiagnosisChecks['channel-link']?.ok).toBe(true);
+    expect(initialDiagnosisChecks['channel-sync']?.ok).toBe(true);
+    expect(initialDiagnosisChecks['context-sync']?.ok).toBe(true);
+    expect(initialDiagnosisChecks['playback-rate']?.ok).toBe(true);
+    expect(initialDiagnosisChecks['playback-rate']?.detail).toContain('expected=2, actual=2');
+    expect(initialDiagnosisChecks['rate-listener']?.ok).toBe(true);
     expect(initial.hasPlayer).toBe(true);
     expect(initial.setPlaybackRate).toBe('function');
     expect(initial.getVideoData).toBe('function');
@@ -237,6 +253,12 @@ test('watch page: DOM contract, default 2x, per-channel persistence and reload r
     const restored = await getActiveVideoInfo(page);
     expect(restored.playbackRate).toBe(1.5);
     expect(restored.readyState).toBeGreaterThanOrEqual(1);
+    const restoredDiagnosis = await page.evaluate(() => window.CY.diagnose());
+    expect(restoredDiagnosis.ok).toBe(true);
+    expect(restoredDiagnosis.summary.errors).toBe(0);
+    const restoredRateCheck = restoredDiagnosis.checks.find(check => check.id === 'playback-rate');
+    expect(restoredRateCheck?.ok).toBe(true);
+    expect(restoredRateCheck?.detail).toContain('expected=1.5, actual=1.5');
     await context.close();
 });
 
@@ -311,6 +333,7 @@ test('shorts page: script targets the active reel video and applies 2x without p
             Array.from(document.querySelectorAll('video')).find(video => video.readyState > 0 && video.getBoundingClientRect().width > 0);
         return {
             report: window.CY.inspect(),
+            diagnosis: window.CY.diagnose(),
             activeRate: active?.playbackRate ?? null,
             activeReadyState: active?.readyState ?? null,
             videos,
@@ -322,6 +345,15 @@ test('shorts page: script targets the active reel video and applies 2x without p
     expect(state.report.selectors.video).toBe(true);
     expect(state.report.selectors.channelLink).toBe(false);
     expect(state.report.features).toEqual({ playbackRate: true, perChannelSettings: false });
+    expect(state.diagnosis.ok).toBe(true);
+    expect(state.diagnosis.pageType).toBe('shorts');
+    expect(state.diagnosis.summary.errors).toBe(0);
+    const shortsDiagnosisChecks = Object.fromEntries(state.diagnosis.checks.map(check => [check.id, check]));
+    expect(shortsDiagnosisChecks.player).toBeUndefined();
+    expect(shortsDiagnosisChecks.video?.ok).toBe(true);
+    expect(shortsDiagnosisChecks['playback-rate']?.ok).toBe(true);
+    expect(shortsDiagnosisChecks['playback-rate']?.detail).toContain('expected=2, actual=2');
+    expect(shortsDiagnosisChecks['rate-listener']?.ok).toBe(true);
     expect(state.activeReadyState).toBeGreaterThanOrEqual(1);
     expect(state.activeRate).toBe(2);
     expect(state.videos.some(video => video.visible && video.readyState >= 1 && video.playbackRate === 2)).toBe(true);
@@ -372,6 +404,7 @@ test('live page: live detection keeps playback at 1x and does not save live rate
         return {
             url: location.href,
             report: window.CY.inspect(),
+            diagnosis: window.CY.diagnose(),
             playbackRate: video?.playbackRate ?? null,
             duration: video?.duration ?? null,
             isLiveFlag: data?.isLive ?? null,
@@ -389,6 +422,14 @@ test('live page: live detection keeps playback at 1x and does not save live rate
     expect(state.report.selectors).toEqual({ player: true, video: true, channelLink: true });
     expect(state.report.features).toEqual({ playbackRate: true, perChannelSettings: true });
     expect(state.playbackRate).toBe(1);
+    expect(state.diagnosis.ok).toBe(true);
+    expect(state.diagnosis.pageType).toBe('standard');
+    expect(state.diagnosis.summary.errors).toBe(0);
+    const liveDiagnosisChecks = Object.fromEntries(state.diagnosis.checks.map(check => [check.id, check]));
+    expect(liveDiagnosisChecks.live?.ok).toBe(true);
+    expect(liveDiagnosisChecks.live?.detail).toContain('Live stream detected');
+    expect(liveDiagnosisChecks['playback-rate']?.ok).toBe(true);
+    expect(liveDiagnosisChecks['playback-rate']?.detail).toContain('expected=1, actual=1');
 
     await page.waitForTimeout(1200);
     await page.evaluate(() => {
