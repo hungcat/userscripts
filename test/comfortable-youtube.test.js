@@ -571,3 +571,42 @@ test('menu command resets only saved playback speeds', () => {
     assert.equal(h.store.get('OTHER_SETTING'), 'keep');
     assert.match(h.alerts[h.alerts.length - 1], /Deleted 2/);
 });
+
+test('menu command keeps saved speeds when confirmation is cancelled', () => {
+    const h = createHarness({
+        confirm: false,
+        store: {
+            CY_PLAYBACKRATE_UC_A: 1.5,
+            CY_PLAYBACKRATE_UC_B: 2,
+        },
+    });
+    const reset = h.commands.get('Reset saved playback speeds');
+    reset();
+    assert.equal(h.store.get('CY_PLAYBACKRATE_UC_A'), 1.5);
+    assert.equal(h.store.get('CY_PLAYBACKRATE_UC_B'), 2);
+    assert.equal(h.alerts.length, 0);
+});
+
+test('menu command prefers the page confirm dialog over the sandbox window', () => {
+    const h = createHarness({
+        store: { CY_PLAYBACKRATE_UC_A: 1.5 },
+        confirm: false,
+    });
+    let prompt = null;
+    const unsafeAlerts = [];
+    h.context.unsafeWindow.confirm = message => {
+        prompt = message;
+        return false;
+    };
+    h.context.unsafeWindow.alert = message => unsafeAlerts.push(message);
+    const reset = h.commands.get('Reset saved playback speeds');
+    reset();
+    assert.match(prompt, /Delete 1 saved playback speed/);
+    assert.equal(h.store.get('CY_PLAYBACKRATE_UC_A'), 1.5);
+    assert.deepEqual(unsafeAlerts, []);
+
+    h.context.unsafeWindow.confirm = () => true;
+    reset();
+    assert.equal(h.store.has('CY_PLAYBACKRATE_UC_A'), false);
+    assert.match(unsafeAlerts[0], /Deleted 1/);
+});

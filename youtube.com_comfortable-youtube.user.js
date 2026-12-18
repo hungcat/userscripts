@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Comfortable YouTube
 // @namespace    https://github.com/hungcat/userscripts/
-// @version      0.9.0
+// @version      0.9.1
 // @description  Remember playback speed for each channel and make YouTube more comfortable to watch
 // @author       hungcat
 // @match        *://www.youtube.com/*
@@ -455,13 +455,42 @@
             notify('[CY] No saved playback speeds.');
             return;
         }
-        if (typeof window.confirm === 'function' && !window.confirm(`[CY] Delete ${keys.length} saved playback speed(s)?`)) return;
+        if (!confirmDialog(`[CY] Delete ${keys.length} saved playback speed(s)?`)) return;
         keys.forEach(key => GM_deleteValue(key));
         notify(`[CY] Deleted ${keys.length} saved playback speed(s).`);
     }
 
+    function getDialogTargets() {
+        const targets = [];
+        if (typeof unsafeWindow !== 'undefined' && unsafeWindow) targets.push(unsafeWindow);
+        targets.push(window);
+        return targets;
+    }
+
+    function confirmDialog(message) {
+        for (const target of getDialogTargets()) {
+            try {
+                if (target && typeof target.confirm === 'function') {
+                    return Boolean(target.confirm(message));
+                }
+            } catch (error) {
+                // Try the next window object (sandboxed confirm may be unavailable).
+            }
+        }
+        return false;
+    }
+
     function notify(message) {
-        if (typeof window.alert === 'function') window.alert(message);
+        for (const target of getDialogTargets()) {
+            try {
+                if (target && typeof target.alert === 'function') {
+                    target.alert(message);
+                    return;
+                }
+            } catch (error) {
+                // Try the next window object (sandboxed alert may be unavailable).
+            }
+        }
     }
 
     function resolvePlaybackRate(playbackRateKey, isLive, savedRate) {
